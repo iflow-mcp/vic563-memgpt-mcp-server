@@ -1,11 +1,10 @@
 {
-  "name": "Letta(MemGPT)",
+  "name": "@iflow-mcp/vic563-memgpt-mcp-server",
   "version": "0.1.0",
   "description": "LLM Memory",
-  "private": true,
   "type": "module",
   "bin": {
-    "Letta(MemGPT)": "./build/index.js"
+    "iflow-mcp_vic563-memgpt-mcp-server": "./build/index.js"
   },
   "files": [
     "build"
@@ -18,10 +17,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "0.6.0",
-    "@types/sqlite3": "^3.1.11",
     "axios": "^1.7.9",
-    "dotenv": "^16.4.7",
-    "sqlite3": "^5.1.7"
+    "dotenv": "^16.4.7"
   },
   "devDependencies": {
     "@types/node": "^20.17.11",

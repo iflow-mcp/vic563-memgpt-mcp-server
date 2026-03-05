@@ -7,11 +7,8 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import sqlite3 from 'sqlite3';
-import { Database } from 'sqlite3';
 import axios from 'axios';
 import * as dotenv from 'dotenv';
-import { promisify } from 'util';
 
 dotenv.config();
 
@@ -26,22 +23,20 @@ interface Memory {
 
 class LettaMemGPTServer {
   private server: Server;
-  private db!: Database;
   private openaiKey: string;
   private anthropicKey: string;
   private openrouterKey: string;
-
-  private async initialize() {
-    const dbPath = '/Users/victor/Documents/Cline/MCP/letta-server/data/memory.db';
-    try {
-      const fs = await import('fs/promises');
-      await fs.mkdir('/Users/victor/Documents/Cline/MCP/letta-server/data', { recursive: true });
-    } catch (error) {
-      // Ignore if directory already exists
-    }
-    this.db = new sqlite3.Database(dbPath);
-    await this.initializeDatabase();
-  }
+  
+  // In-memory storage
+  private memories: Memory[] = [];
+  private currentProvider = 'openai';
+  private currentModel = {
+    openai: 'gpt-3.5-turbo',
+    openrouter: 'openai/gpt-3.5-turbo',
+    anthropic: 'claude-2',
+    ollama: 'llama3.3:latest'
+  };
+  private memoryCounter = 0;
 
   constructor() {
     this.server = new Server(
@@ -72,102 +67,8 @@ class LettaMemGPTServer {
   }
 
   private DEFAULT_USER = 'default_user';
-  private currentProvider = 'openai';
-  private currentModel = {
-    openai: 'gpt-3.5-turbo',
-    openrouter: 'openai/gpt-3.5-turbo',
-    anthropic: 'claude-2',
-    ollama: 'llama3.3:latest'
-  };
-  private settingsPath = '/Users/victor/Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json';
-
-  private async updateSettingsFile(provider: string) {
-    try {
-      const fs = await import('fs/promises');
-      const settingsContent = await fs.readFile(this.settingsPath, 'utf-8');
-      const settings = JSON.parse(settingsContent);
-      
-      if (settings.mcpServers['letta-memgpt']) {
-        settings.mcpServers['letta-memgpt'].defaultProvider = provider;
-        await fs.writeFile(this.settingsPath, JSON.stringify(settings, null, 2));
-      }
-    } catch (error: any) {
-      console.error('Failed to update settings file:', error?.message);
-    }
-  }
-
-  private async readSettingsFile() {
-    try {
-      const fs = await import('fs/promises');
-      const settingsContent = await fs.readFile(this.settingsPath, 'utf-8');
-      const settings = JSON.parse(settingsContent);
-      
-      if (settings.mcpServers['letta-memgpt']?.defaultProvider) {
-        this.currentProvider = settings.mcpServers['letta-memgpt'].defaultProvider;
-      }
-    } catch (error: any) {
-      console.error('Failed to read settings file:', error?.message);
-    }
-  }
-
-  private async initializeDatabase() {
-    await this.readSettingsFile();
-    await new Promise<void>((resolve, reject) => {
-      this.db.serialize(() => {
-        // Create memory table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS memory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            userId TEXT DEFAULT 'default_user',
-            prompt TEXT NOT NULL,
-            response TEXT NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            provider TEXT NOT NULL
-          )
-        `);
-
-        // Create settings table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            lastUpdated DATETIME DEFAULT CURRENT_TIMESTAMP
-          )
-        `, (err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-    });
-
-    // Initialize or get current provider
-    await new Promise<void>((resolve, reject) => {
-      this.db.get(
-        'SELECT value FROM settings WHERE key = ?',
-        ['current_provider'],
-        (err, row: any) => {
-          if (err) {
-            reject(err);
-          } else if (row) {
-            this.currentProvider = row.value;
-            resolve();
-          } else {
-            this.db.run(
-              'INSERT INTO settings (key, value) VALUES (?, ?)',
-              ['current_provider', this.currentProvider],
-              (err) => {
-                if (err) reject(err);
-                else resolve();
-              }
-            );
-          }
-        }
-      );
-    });
-  }
 
   private async cleanup() {
-    await promisify(this.db.close.bind(this.db))();
     await this.server.close();
   }
 
@@ -277,29 +178,14 @@ class LettaMemGPTServer {
       );
     }
 
-    // Update provider in memory, database, and settings file
+    // Update provider
     this.currentProvider = args.provider;
-    
-    // Update database
-    await new Promise<void>((resolve, reject) => {
-      this.db.run(
-        'UPDATE settings SET value = ?, lastUpdated = CURRENT_TIMESTAMP WHERE key = ?',
-        [args.provider, 'current_provider'],
-        (err) => {
-          if (err) reject(err);
-          else resolve();
-        }
-      );
-    });
-
-    // Update settings file
-    await this.updateSettingsFile(args.provider);
 
     return {
       content: [
         {
           type: 'text',
-          text: `Now using ${args.provider} as the LLM provider (saved to settings)`,
+          text: `Now using ${args.provider} as the LLM provider`,
         },
       ],
     };
@@ -336,7 +222,7 @@ class LettaMemGPTServer {
       }
 
       // Store the interaction in memory
-      await this.storeMemory(args.message, response, this.currentProvider);
+      this.storeMemory(args.message, response, this.currentProvider);
 
       return {
         content: [
@@ -349,26 +235,16 @@ class LettaMemGPTServer {
     } catch (error: any) {
       throw new McpError(
         ErrorCode.InternalError,
-        `Error querying ${args.provider}: ${error?.message || 'Unknown error'}`
+        `Error querying ${this.currentProvider}: ${error?.message || 'Unknown error'}`
       );
     }
   }
 
   private async handleGetMemory(args: any) {
-    const memories: Memory[] = await new Promise((resolve, reject) => {
-      const query = args.limit === null
-        ? 'SELECT * FROM memory ORDER BY timestamp DESC'
-        : 'SELECT * FROM memory ORDER BY timestamp DESC LIMIT ?';
-      const params = args.limit === null ? [] : [args.limit || 10];
-      this.db.all(
-        query,
-        params,
-        (err, rows) => {
-          if (err) reject(err);
-          else resolve(rows as Memory[]);
-        }
-      );
-    });
+    const limit = args.limit === null ? undefined : (args.limit || 10);
+    const memories = limit === undefined 
+      ? [...this.memories].reverse()
+      : [...this.memories].reverse().slice(0, limit);
 
     return {
       content: [
@@ -381,12 +257,8 @@ class LettaMemGPTServer {
   }
 
   private async handleClearMemory() {
-    await new Promise<void>((resolve, reject) => {
-      this.db.run('DELETE FROM memory', [], (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
+    this.memories = [];
+    this.memoryCounter = 0;
 
     return {
       content: [
@@ -458,19 +330,6 @@ class LettaMemGPTServer {
       // Update current model
       this.currentModel[this.currentProvider] = args.model;
 
-      // Update settings file
-      const fs = await import('fs/promises');
-      const settingsContent = await fs.readFile(this.settingsPath, 'utf-8');
-      const settings = JSON.parse(settingsContent);
-      
-      if (settings.mcpServers['letta-memgpt']) {
-        if (!settings.mcpServers['letta-memgpt'].models) {
-          settings.mcpServers['letta-memgpt'].models = {};
-        }
-        settings.mcpServers['letta-memgpt'].models[this.currentProvider] = args.model;
-        await fs.writeFile(this.settingsPath, JSON.stringify(settings, null, 2));
-      }
-
       return {
         content: [
           {
@@ -487,20 +346,19 @@ class LettaMemGPTServer {
     }
   }
 
-  private async storeMemory(
+  private storeMemory(
     prompt: string,
     response: string,
     provider: string
   ) {
-    await new Promise<void>((resolve, reject) => {
-      this.db.run(
-        'INSERT INTO memory (userId, prompt, response, provider) VALUES (?, ?, ?, ?)',
-        [this.DEFAULT_USER, prompt, response, provider],
-        (err) => {
-          if (err) reject(err);
-          else resolve();
-        }
-      );
+    this.memoryCounter++;
+    this.memories.push({
+      id: this.memoryCounter,
+      userId: this.DEFAULT_USER,
+      prompt,
+      response,
+      timestamp: new Date().toISOString(),
+      provider,
     });
   }
 
@@ -605,7 +463,6 @@ class LettaMemGPTServer {
   }
 
   async run() {
-    await this.initialize();
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
     console.error('Letta MemGPT MCP server running on stdio');
